@@ -580,14 +580,39 @@ class BeSafe:
                 raise self.Forbidden(f"{method} is not allowed for third-party modules")
         return
 
+    @classmethod
+    def _strip_login_chat(cls, value):
+        """Drop the login-code chat (777000) from a dialogs result in place.
+
+        Returns True when ``value`` was a dialogs container holding the login
+        chat and no longer holds sensitive content after stripping. Used so a
+        full dialog listing does not trip the login-code guard, while genuine
+        reads of login-code messages stay blocked.
+        """
+        dialogs = getattr(value, "dialogs", None)
+        if not isinstance(dialogs, list):
+            return False
+        kept = [d for d in dialogs if not cls.sensitive_message(d)]
+        if len(kept) == len(dialogs):
+            return False
+        try:
+            value.dialogs = kept
+            messages = getattr(value, "messages", None)
+            if isinstance(messages, list):
+                value.messages = [m for m in messages if not cls.sensitive_message(m)]
+        except Exception:
+            return False
+        return not cls.contains_sensitive(value)
+
     def _filter_result(self, result):
         if isinstance(result, (list, tuple)):
             return type(result)(self._filter_result(item) for item in result)
         if not isinstance(result, asyncio.Future):
             if self.contains_sensitive(result):
-                raise self.Forbidden(
-                    "Third-party code may not read login-code messages"
-                )
+                if not self._strip_login_chat(result):
+                    raise self.Forbidden(
+                        "Third-party code may not read login-code messages"
+                    )
             return result
         filtered = asyncio.get_running_loop().create_future()
 
@@ -602,9 +627,10 @@ class BeSafe:
             try:
                 value = source.result()
                 if self.contains_sensitive(value):
-                    raise self.Forbidden(
-                        "Third-party code may not read login-code messages"
-                    )
+                    if not self._strip_login_chat(value):
+                        raise self.Forbidden(
+                            "Third-party code may not read login-code messages"
+                        )
             except Exception as error:
                 filtered.set_exception(error)
             else:
@@ -638,9 +664,10 @@ class BeSafe:
                 module = self.culprit(sys._getframe(1))
                 result = await original(*args, **kwargs)
                 if module and self.contains_sensitive(result):
-                    raise self.Forbidden(
-                        "Third-party code may not read login-code messages"
-                    )
+                    if not self._strip_login_chat(result):
+                        raise self.Forbidden(
+                            "Third-party code may not read login-code messages"
+                        )
                 return result
 
         else:

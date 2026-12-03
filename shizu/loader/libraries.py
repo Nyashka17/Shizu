@@ -19,9 +19,7 @@ import re
 import subprocess
 from urllib.parse import urlparse
 
-from shizu import loader
 from shizu.inter import inter
-
 from shizu.loader.compiler import ModuleCompiler
 from shizu.loader.dependencies import VALID_PIP_PACKAGES
 from shizu.loader.models import Library, LoadError
@@ -73,7 +71,9 @@ class LibraryLoader:
             if retried or not match:
                 raise LoadError(f"Library {url} failed to import: {error}") from error
             try:
-                await loader._install_requirements(
+                from shizu.loader import _install_requirements
+
+                await _install_requirements(
                     [
                         item
                         for item in match[1].split()

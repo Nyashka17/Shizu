@@ -21,15 +21,14 @@ import re
 import subprocess
 import sys
 
-from shizu import loader, utils
 from shizu import logger as logger_
+from shizu import transpiler, utils
 from shizu.inter import inter
-from shizu.security import SecretRedactor
-from shizu.remote import RemoteModuleError
-from shizu.translator import Translator
-
 from shizu.loader.compiler import ModuleCompiler
 from shizu.loader.dependencies import DependencyInstaller
+from shizu.remote import RemoteModuleError
+from shizu.security import SecretRedactor
+from shizu.translator import Translator
 
 
 class ModuleLoader:
@@ -90,25 +89,45 @@ class ModuleLoader:
                 manager._remote_problem(origin, error)
                 raise
 
+        # Step 3: BeSafe review runs on the exact pinned bytes (the original
+        # Heroku/Hikka source). This keeps the SHA-256 integrity chain intact:
+        # remote_modules pins the original, so the approved source must match it.
         if manager.load_guard:
-            verdict = await manager.load_guard(module_source, origin)
+            verdict = await manager.load_guard(original_source, origin)
             if verdict is not True:
                 return verdict
 
         if remote:
             manager.remote_modules.remember(origin, original_source)
 
-        is_telethon = manager._is_telethon_module(original_source)
+        # Step 2 (after approval): static AST recombination into native Shizu.
+        # The recombined source is what executes and is saved locally; the
+        # original stays pinned for SHA-256 verification and update diffs.
+        ported = False
+        port_engine = None
+        module_source = original_source
+        if manager._auto_port_enabled():
+            try:
+                result = transpiler.transpile(original_source)
+            except Exception as error:
+                return self._fail(original_source, origin, error)
+            if result.ported:
+                module_source = result.source
+                ported = True
+                port_engine = result.engine
+
+        is_telethon = manager._is_telethon_module(module_source)
 
         if is_telethon:
             if not await manager._telethon_ready():
                 return "OTL"
-            try:
-                module_source = inter.transform(original_source)
-            except Exception as error:
-                return self._fail(original_source, origin, error)
-        else:
-            module_source = original_source
+            # Recombined Telethon modules already carry native imports; only
+            # untouched hikkatl sources still need the legacy transform.
+            if not ported:
+                try:
+                    module_source = inter.transform(module_source)
+                except Exception as error:
+                    return self._fail(original_source, origin, error)
 
         try:
             class_name = ModuleCompiler.module_class_name(module_source)
@@ -160,7 +179,7 @@ class ModuleLoader:
                 requirements = (
                     []
                     if did_requirements
-                    else DependencyInstaller.declared_requirements(original_source)
+                    else DependencyInstaller.declared_requirements(module_source)
                 )
                 if not requirements:
                     requirement = DependencyInstaller.missing_requirement(error)
@@ -181,7 +200,9 @@ class ModuleLoader:
                     f"<code>{utils.escape_html(', '.join(requirements))}</code>..."
                 )
                 try:
-                    await loader._install_requirements(requirements)
+                    from shizu.loader import _install_requirements
+
+                    await _install_requirements(requirements)
                 except (subprocess.CalledProcessError, OSError) as install_error:
                     output = manager._pip_error(install_error)
                     reason = (
@@ -226,4 +247,5 @@ class ModuleLoader:
 
         if remote:
             manager.remote_modules.install(origin, original_source)
+        manager.compiled_modules[instance.name] = (module_source, port_engine)
         return instance.name

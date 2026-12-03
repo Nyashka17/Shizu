@@ -29,11 +29,6 @@ from telethon.tl.functions.channels import JoinChannelRequest
 
 from shizu import bot, database, dispatcher, extrapatchs, health, loader, utils
 from shizu import logger as logger_
-from shizu.remote import RemoteModuleRegistry
-from shizu.security import SafeMode
-from shizu.telegram.exceptions import TelegramConnectionError
-from shizu.translator import Translator
-
 from shizu.loader.compat import TelethonCompatibility
 from shizu.loader.config import ModuleConfiguration
 from shizu.loader.dependencies import DependencyInstaller
@@ -45,6 +40,10 @@ from shizu.loader.registration import ModuleRegistrar
 from shizu.loader.scheduler import TaskScheduler
 from shizu.loader.sources import ModuleSources
 from shizu.loader.storage import CUSTOM_MODULES_PATH, save_module
+from shizu.remote import RemoteModuleRegistry
+from shizu.security import SafeMode
+from shizu.telegram.exceptions import TelegramConnectionError
+from shizu.translator import Translator
 
 
 class ModulesManager:
@@ -81,6 +80,7 @@ class ModulesManager:
         self.last_commands: dict[int, tuple] = {}
         self._libraries: dict[str, Library] = {}
         self.raw_modules: dict[str, str] = {}
+        self.compiled_modules: dict[str, tuple[str, str | None]] = {}
         self.module_load_errors: dict[tuple[str, str], str] = {}
         self._join_requests: dict[str, tuple] = {}
 
@@ -93,6 +93,18 @@ class ModulesManager:
     def _pip_error(error: Exception) -> str:
         """pip's own error output, or the exception text when there is none"""
         return DependencyInstaller.error_output(error)
+
+    def _auto_port_enabled(self) -> bool:
+        """Whether Heroku/Hikka sources are recombined into native Shizu modules.
+
+        Reads ``auto_port_modules`` from the ShizuLoader config; defaults to True
+        when the config is not available yet (e.g. very early startup).
+        """
+        module = self.find_module_strict("ShizuLoader")
+        config = getattr(module, "config", None) if module else None
+        if config is not None and "auto_port_modules" in config:
+            return bool(config["auto_port_modules"])
+        return True
 
     def _is_telethon_module(self, source_code: str) -> bool:
         """Checks if the module is a Telethon module"""

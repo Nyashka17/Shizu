@@ -19,13 +19,12 @@ import sys
 from importlib.machinery import ModuleSpec
 
 from shizu import utils
-from shizu.translator import Strings, Translator
-
 from shizu.loader.compat import TelethonCompatibility
 from shizu.loader.compiler import ModuleCompiler
 from shizu.loader.handlers import HandlerRegistry
 from shizu.loader.models import Module
 from shizu.loader.provenance import is_core_source
+from shizu.translator import Strings, Translator
 
 
 class ModuleRegistrar:
@@ -90,7 +89,9 @@ class ModuleRegistrar:
             except Exception:
                 if trusted:
                     self.manager._core_modules[:] = [
-                        core for core in self.manager._core_modules if core is not instance
+                        core
+                        for core in self.manager._core_modules
+                        if core is not instance
                     ]
                 handlers.remove(instance)
                 raise
