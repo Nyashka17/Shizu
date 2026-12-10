@@ -15,11 +15,18 @@
 
 """Hikka compatible `..inline.types` names mapped onto Shizu / aiogram types"""
 
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import Message
 
-from shizu.bot.events import InlineCall
+from shizu.bot.events import InlineCall, InlineMessage
 
-InlineMessage = CallbackQuery
+__all__ = [
+    "InlineCall",
+    "InlineMessage",
+    "BotInlineCall",
+    "BotInlineMessage",
+    "BotMessage",
+]
+
 BotInlineCall = InlineCall
 BotInlineMessage = Message
 BotMessage = Message

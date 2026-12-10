@@ -47,6 +47,7 @@ import json
 import logging
 import re
 import sys
+import time
 from typing import Any
 
 import aiogram
@@ -269,6 +270,85 @@ class InlineCall:
         self.edit = functools.partial(edit, self=self)
 
 
+class _InlineEditQuery:
+    """Query shim carrying only an inline message id for `edit`"""
+
+    def __init__(self, inline_message_id: str | None):
+        self.inline_message_id = inline_message_id
+
+
+class InlineMessage:
+    """Handle to a sent inline form (Hikka `..inline.types.InlineMessage`)"""
+
+    def __init__(
+        self,
+        inline_manager=None,
+        unit_id: str | None = None,
+        inline_message_id: str | None = None,
+        **kwargs,
+    ):
+        self.inline_manager = (
+            inline_manager
+            or kwargs.get("manager")
+            or kwargs.get("bot_manager")
+            or kwargs.get("bot")
+        )
+        self.manager = self.inline_manager
+        self.unit_id = unit_id
+        self.inline_message_id = inline_message_id
+
+    @property
+    def _unit(self) -> dict | None:
+        if self.inline_manager is None or self.unit_id is None:
+            return None
+        return self.inline_manager._forms.get(self.unit_id)
+
+    async def edit(self, text: str = "", reply_markup=None, rich_message=None, **kwargs):
+        """Edit the form message, optionally replacing it with a rich message"""
+        allowed = {
+            key: kwargs[key]
+            for key in ("force_me", "always_allow", "disable_web_page_preview")
+            if key in kwargs
+        }
+        return await edit(
+            text,
+            reply_markup,
+            self=self.inline_manager,
+            query=_InlineEditQuery(self.inline_message_id),
+            form=self._unit,
+            form_uid=self.unit_id,
+            inline_message_id=self.inline_message_id,
+            rich_message=rich_message,
+            **allowed,
+        )
+
+    async def delete(self) -> bool:
+        """Delete the form message from the chat"""
+        if self.inline_manager is None or self.unit_id not in self.inline_manager._forms:
+            return False
+        return await delete(
+            self=self.inline_manager, form=self._unit, form_uid=self.unit_id
+        )
+
+    async def unload(self) -> bool:
+        """Forget the form without deleting its message"""
+        if self.inline_manager is None or self.unit_id is None:
+            return False
+        unit = self.inline_manager._forms.pop(self.unit_id, None)
+        self.inline_manager._error_events.pop(self.unit_id, None)
+        hook = (unit or {}).pop("on_unload", None)
+        if callable(hook):
+            with contextlib.suppress(Exception):
+                result = hook()
+                if inspect.isawaitable(result):
+                    await result
+        return unit is not None
+
+    async def answer(self, *args, **kwargs) -> bool:
+        """Inline messages have no callback query to answer"""
+        return True
+
+
 
 class Events(Item):
     """Events handler for inline forms and lists"""
@@ -291,6 +371,7 @@ class Events(Item):
 
     def __init__(self):
         self._forms = {}
+        self._error_events = {}
         self._custom_map = {}
         self._states = {}
         self._me = database.db.get("shizu.me", "me")
@@ -314,10 +395,17 @@ class Events(Item):
     def _expire(self, form_uid: str) -> None:
         """Drop a form and its buttons once its ttl has passed"""
         form = self._forms.pop(form_uid, None) or {}
+        self._error_events.pop(form_uid, None)
         buttons = form.get("buttons", [])
         if isinstance(buttons, list):
             for button in array_sum(buttons):
                 self._custom_map.pop(button.get("_callback_data"), None)
+        hook = form.pop("on_unload", None)
+        if callable(hook):
+            with contextlib.suppress(Exception):
+                result = hook()
+                if inspect.isawaitable(result):
+                    utils.spawn(result)
 
     def _input_buttons(self, switch_query: str):
         """Input button with this switch query: from a form first, then from refreshed markups"""
@@ -691,6 +779,62 @@ class Events(Item):
             )
             await self.enable_inline(username)
             return await self._app.get_inline_bot_results(username, query)
+
+    async def _invoke_unit(self, unit_id: str, message, reply_to=None):
+        """Send a prepared unit through the inline bot and return the sent message
+
+        The unit must already be registered in `_forms`/`_units`; when the
+        user picks the result, `_chosen_inline_handler` stores
+        `inline_message_id` on it and sets its `future` event.
+        """
+        unit = self._forms.get(unit_id)
+        if unit is None:
+            raise ValueError(f"Unknown inline unit: {unit_id}")
+        chat_id = message if isinstance(message, int) else utils.get_chat_id(message)
+        results = await self._inline_results(unit_id)
+        if not getattr(results, "results", None):
+            raise RuntimeError("Inline bot returned no results for the unit")
+        sent = await self._app.send_inline_bot_result(
+            chat_id,
+            results.query_id,
+            results.results[0].id,
+            reply_to_message_id=reply_to,
+        )
+        unit["chat"] = chat_id
+        unit["message_id"] = sent.id
+        ttl = unit.get("ttl")
+        if isinstance(ttl, int) and ttl > 1_000_000_000:
+            delay = ttl - int(time.time())
+            if delay > 0:
+                asyncio.get_running_loop().call_later(delay, self._expire, unit_id)
+        return sent
+
+    async def _edit_rich_inline(
+        self,
+        inline_message_id: str,
+        html: str,
+        reply_markup=None,
+        form_uid: str | None = None,
+        fallback_text: str = "",
+    ):
+        """Replace an inline message with rich HTML through the Bot API"""
+        return await edit(
+            fallback_text or html,
+            reply_markup,
+            self=self,
+            form=self._forms.get(form_uid) if form_uid else None,
+            form_uid=form_uid,
+            inline_message_id=inline_message_id,
+            rich_message={"html": html},
+        )
+
+    def _resolve_handler(self, handler: str):
+        """Resolve a ``ClassName.method`` handler stored by `_generate_markup`"""
+        owner_name, _, method_name = handler.partition(".")
+        for module in self._all_modules.modules:
+            if module.__class__.__name__ == owner_name and hasattr(module, method_name):
+                return getattr(module, method_name)
+        return None
 
     def _is_owner(self, user_id: int) -> bool:
         return user_id in (
@@ -1093,25 +1237,23 @@ class Events(Item):
             form_uid: Form ID or list of buttons
             for_inline_query: If True, filters out buttons that are not allowed in inline query results
         """
-        if isinstance(form_uid, str) and isinstance(
-            self._forms[form_uid]["buttons"], InlineKeyboardMarkup
-        ):
-            return self._forms[form_uid]["buttons"]
+        if isinstance(form_uid, str):
+            stored = self._forms.get(form_uid, {})
+            if isinstance(stored.get("buttons"), InlineKeyboardMarkup):
+                return stored["buttons"]
+            rows_source = stored.get("buttons") or []
         elif isinstance(form_uid, InlineKeyboardMarkup):
             return form_uid
+        else:
+            rows_source = form_uid or []
 
         markup_rows: list[list[InlineKeyboardButton]] = []
 
-        for row in (
-            self._forms[form_uid]["buttons"] if isinstance(form_uid, str) else form_uid
-        ):
+        for row in rows_source:
             for button in row:
                 if "callback" in button and not isinstance(button["callback"], str):
                     func = button["callback"]
                     button["_callback"] = func
-                    button["callback"] = getattr(
-                        func, "__qualname__", type(func).__name__
-                    )
 
                 if "callback" in button and "_callback_data" not in button:
                     button["_callback_data"] = utils.rand(self.CALLBACK_ID_SIZE)
@@ -1141,9 +1283,7 @@ class Events(Item):
                     button["_switch_query"] = utils.rand(10)
                     self._custom_map[button["_switch_query"]] = button
 
-        for row in (
-            self._forms[form_uid]["buttons"] if isinstance(form_uid, str) else form_uid
-        ):
+        for row in rows_source:
             line: list[InlineKeyboardButton] = []
             for button in row:
                 if "ref" in button:
@@ -1208,6 +1348,8 @@ class Events(Item):
     def _rich_payload(self, form: dict) -> dict:
         if form.get("rich_message") is None:
             return {"html": self._rich_html(form)}
+        if isinstance(form["rich_message"], str):
+            return {"html": form["rich_message"]}
         payload = as_dict(form["rich_message"])
         if "html" in payload:
             payload["html"] = self._rich_html(form, payload["html"])
@@ -1354,7 +1496,15 @@ class Events(Item):
 
             button = self._custom_map[query.data]
             if "handler" in button:
-                return await button["handler"](query)
+                handler = button["handler"]
+                if isinstance(handler, str):
+                    handler = self._resolve_handler(handler)
+                if callable(handler):
+                    return await handler(
+                        query,
+                        *button.get("args", ()),
+                        **button.get("kwargs", {}),
+                    )
             object.__setattr__(
                 query, "edit", functools.partial(edit, self=self, query=query)
             )
@@ -1436,6 +1586,17 @@ class Events(Item):
     async def _chosen_inline_handler(
         self, chosen_inline_query: aiogram.types.ChosenInlineResult
     ) -> None:
+        unit = (
+            self._forms.get(chosen_inline_query.query)
+            if chosen_inline_query.query
+            else None
+        )
+        if unit is not None and unit.get("future") is not None:
+            unit["inline_message_id"] = chosen_inline_query.inline_message_id
+            with contextlib.suppress(Exception):
+                unit["future"].set()
+            return
+
         query = chosen_inline_query.query
 
         for form, button in self._input_buttons(
