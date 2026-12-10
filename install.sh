@@ -52,7 +52,7 @@ mkdir -p "$SHIZU_ROOT/.installer"
 
 # Generate random service suffix
 generate_service_suffix() {
-    cat /dev/urandom | tr -dc 'a-z0-9' | fold -w 5 | head -n 1
+    printf "%05x" $((RANDOM * 32768 + RANDOM))
 }
 
 # Get or create service name
