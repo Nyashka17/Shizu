@@ -41,6 +41,8 @@ import grapheme
 import requests
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from pyrogram import Client, enums, types
+from pyrogram.raw import functions as raw_functions
+from pyrogram.raw import types as raw_types
 from pyrogram.raw.types.input_message_entity_mention_name import (
     InputMessageEntityMentionName,
 )
@@ -64,8 +66,6 @@ from pyrogram.raw.types.message_entity_text_url import MessageEntityTextUrl
 from pyrogram.raw.types.message_entity_underline import MessageEntityUnderline
 from pyrogram.raw.types.message_entity_unknown import MessageEntityUnknown
 from pyrogram.raw.types.message_entity_url import MessageEntityUrl
-from pyrogram.raw import functions as raw_functions
-from pyrogram.raw import types as raw_types
 from pyrogram.types import Chat, Message, User
 from pyrogram.types.messages_and_media.message import Str
 from telethon import utils as tl_utils
@@ -618,6 +618,27 @@ def _copy_tl(o: FormattingEntity, client, **kwargs):
     )
 
 
+async def _safe_edit_or_send(message, app, text, reply_id, **kwargs):
+    """Try to edit message, fall back to send_message on DocumentInvalid."""
+    try:
+        return await message.edit(text=text, **kwargs)
+    except Exception as e:
+        if "DOCUMENT_INVALID" in str(e):
+            return await app.send_message(
+                message.chat.id,
+                text,
+                reply_to_message_id=(
+                    message.topic.id
+                    if hasattr(message, "topic") and message.topic
+                    else reply_id
+                    if reply_id
+                    else None
+                ),
+                **kwargs,
+            )
+        raise
+
+
 async def answer(
     message: Message | list[Message],
     response: str | Any,
@@ -795,9 +816,8 @@ async def answer(
                     )
                     if reply_markup
                     else (
-                        await message.edit(
-                            text=response,
-                            **kwargs,
+                        await _safe_edit_or_send(
+                            message, app, response, reply_id, **kwargs
                         )
                         if message.outgoing
                         or (
