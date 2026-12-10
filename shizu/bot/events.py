@@ -310,14 +310,17 @@ class InlineMessage:
             for key in ("force_me", "always_allow", "disable_web_page_preview")
             if key in kwargs
         }
+        inline_message_id = self.inline_message_id or (
+            (self._unit or {}).get("inline_message_id")
+        )
         return await edit(
             text,
             reply_markup,
             self=self.inline_manager,
-            query=_InlineEditQuery(self.inline_message_id),
+            query=_InlineEditQuery(inline_message_id),
             form=self._unit,
             form_uid=self.unit_id,
-            inline_message_id=self.inline_message_id,
+            inline_message_id=inline_message_id,
             rich_message=rich_message,
             **allowed,
         )
@@ -1444,6 +1447,9 @@ class Events(Item):
                         )
                         return
 
+                    if query.inline_message_id:
+                        form["inline_message_id"] = query.inline_message_id
+
                     for name, value in (
                         (
                             "edit",
@@ -1500,6 +1506,10 @@ class Events(Item):
                 if isinstance(handler, str):
                     handler = self._resolve_handler(handler)
                 if callable(handler):
+                    if query.inline_message_id and button.get("form_uid"):
+                        stored = self._forms.get(button["form_uid"])
+                        if stored is not None:
+                            stored["inline_message_id"] = query.inline_message_id
                     return await handler(
                         query,
                         *button.get("args", ()),
